@@ -7,6 +7,7 @@ import { generateSpeech } from '../services/geminiService';
 
 interface StoryDisplayProps {
   story: StoryResponse;
+  storyKey?: string;
   language: string;
   storyStyle: StoryStyle;
   styleLabel: string;
@@ -17,6 +18,9 @@ interface StoryDisplayProps {
   canGoNext: boolean;
   hasNextPageInHistory: boolean;
   isGeneratingNext: boolean;
+  isStreamingStory?: boolean;
+  isLoadingStudyAids?: boolean;
+  isLoadingQuiz?: boolean;
   currentPage: number;
   translations: Record<string, string>;
   isBookmarked: boolean;
@@ -27,7 +31,7 @@ interface StoryDisplayProps {
   showFlashCards: boolean;
   onFlashCardToggle: (word: string, translation: string, isSaved: boolean) => void;
   onLevelChange: (level: CEFRLevel) => void;
-  apiKey: string;
+  onPrefetchNextPage?: () => void;
 }
 
 interface TextSegment {
@@ -79,6 +83,63 @@ const UITooltip: React.FC<UITooltipProps> = ({ content, children, position = 'to
       </div>
     </div>
   );
+};
+
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const WORD_CHAR_RE = /[\p{L}\p{N}\p{M}_'-]/u;
+
+const deduplicateVocabTags = (text: string): string => {
+  if (!text || !text.includes('{')) return text;
+
+  const tagRegex = /\{([^{}|]+?)\s*\|\s*([^{}|]+?)\}/g;
+  let result = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagRegex.exec(text)) !== null) {
+    result += text.slice(lastIndex, match.index);
+
+    const rawWord = match[1].trim();
+    const rawTranslation = match[2].trim();
+
+    if (rawWord && rawTranslation) {
+      const trailingSpacesMatch = result.match(/[ \t]+$/);
+      const trailingSpacesLen = trailingSpacesMatch ? trailingSpacesMatch[0].length : 0;
+      const beforeSpaces = trailingSpacesLen > 0 ? result.slice(0, -trailingSpacesLen) : result;
+
+      let dedupedWord = rawWord;
+
+      if (beforeSpaces.length >= rawWord.length) {
+        const candidateStart = beforeSpaces.length - rawWord.length;
+        const candidateSlice = beforeSpaces.slice(candidateStart);
+
+        if (candidateSlice.toLocaleLowerCase() === rawWord.toLocaleLowerCase()) {
+          const charBefore = candidateStart > 0 ? beforeSpaces[candidateStart - 1] : '';
+          const isValidBoundary =
+            candidateStart === 0 ||
+            CJK_CHAR_RE.test(rawWord) ||
+            !WORD_CHAR_RE.test(charBefore);
+
+          if (isValidBoundary) {
+            result = beforeSpaces.slice(0, candidateStart);
+            dedupedWord = candidateSlice;
+          }
+        }
+      }
+
+      result += `{${dedupedWord}|${rawTranslation}}`;
+    } else {
+      result += match[0];
+    }
+
+    lastIndex = tagRegex.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    result += text.slice(lastIndex);
+  }
+
+  return result;
 };
 
 /**
@@ -231,6 +292,7 @@ const getThemeForStyle = (style: StoryStyle) => {
 
 export const StoryDisplay: React.FC<StoryDisplayProps> = ({ 
   story, 
+  storyKey,
   language, 
   storyStyle,
   styleLabel, 
@@ -241,6 +303,9 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
   canGoNext,
   hasNextPageInHistory,
   isGeneratingNext,
+  isStreamingStory = false,
+  isLoadingStudyAids = false,
+  isLoadingQuiz = false,
   currentPage,
   translations,
   isBookmarked,
@@ -251,19 +316,23 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
   showFlashCards,
   onFlashCardToggle,
   onLevelChange,
-  apiKey
+  onPrefetchNextPage
 }) => {
   const [showTranslation, setShowTranslation] = useState(false);
   const [activeTooltipId, setActiveTooltipId] = useState<string | null>(null);
   const [quizAnswers, setQuizAnswers] = useState<Record<number, string>>({});
   const [activeTab, setActiveTab] = useState<'quiz' | 'flashcards'>('quiz');
-  const [flippedCards, setFlippedCards] = useState<Set<number>>(new Set());
+  const [flippedCards, setFlippedCards] = useState<Set<string>>(new Set());
   const [isPlaying, setIsPlaying] = useState(false);
+  const [speechError, setSpeechError] = useState<string | null>(null);
   const isPlayingRef = useRef(false);
+  const playbackSessionRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const prefetchAbortControllerRef = useRef<AbortController | null>(null);
+  const prefetchedSpeechRef = useRef<{ sessionId: number; text: string; promise: Promise<string> } | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const utteranceQueueRef = useRef<string[]>([]);
-  const pauseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
@@ -276,200 +345,382 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
     else if (showQuiz && showFlashCards && activeTab === 'quiz') setActiveTab('quiz'); // Preserve unless invalid
   }, [showQuiz, showFlashCards]);
 
+  const effectiveStoryKey = storyKey ?? story;
+
   useEffect(() => {
     setShowTranslation(false);
     setActiveTooltipId(null);
     setQuizAnswers({});
     setFlippedCards(new Set());
+    setSpeechError(null);
     stopSpeech();
-    // If both are enabled, default back to quiz on new story load
+    // If both are enabled, default back to quiz on new story/page load
     if (showQuiz) setActiveTab('quiz');
     else if (showFlashCards) setActiveTab('flashcards');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [story]);
+  }, [effectiveStoryKey]);
 
-  // Initialize AudioContext
+  // Cleanup AudioContext on unmount
   useEffect(() => {
-    if (typeof window !== 'undefined') {
-      audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
-    }
     return () => {
       stopSpeech();
-      if (audioContextRef.current?.state !== 'closed') {
-        audioContextRef.current?.close().catch(() => {});
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {});
       }
+      audioContextRef.current = null;
     };
   }, []);
 
+  const ensureAudioContext = (): AudioContext => {
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioContextRef.current = new AudioCtx();
+    }
+    return audioContextRef.current;
+  };
+
   const stopSpeech = () => {
+    playbackSessionRef.current += 1;
     setIsPlaying(false);
     isPlayingRef.current = false;
-    
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+
+    if (prefetchAbortControllerRef.current) {
+      prefetchAbortControllerRef.current.abort();
+      prefetchAbortControllerRef.current = null;
+    }
+    prefetchedSpeechRef.current = null;
+
     if (audioSourceRef.current) {
+      audioSourceRef.current.onended = null;
       try {
         audioSourceRef.current.stop();
-      } catch (e) {
+      } catch {
         // Ignore if already stopped
       }
       audioSourceRef.current.disconnect();
       audioSourceRef.current = null;
     }
-    
-    if (pauseTimeoutRef.current) {
-      clearTimeout(pauseTimeoutRef.current);
-      pauseTimeoutRef.current = null;
-    }
+
     utteranceQueueRef.current = [];
   };
 
   const cleanTextForSpeech = (text: string) => {
-    // Remove vocab tags {word|translation} and just keep the word
-    return text.replace(/\{([^{}|]+?)\s*\|\s*([^{}|]+?)\}/g, '$1');
+    // Deduplicate any legacy "word {word|translation}" pairs before removing tags
+    return deduplicateVocabTags(text).replace(/\{([^{}|]+?)\s*\|\s*([^{}|]+?)\}/g, '$1');
   };
 
-  const getSpeechSettings = (level: string) => {
-    switch (level) {
-      case 'A1': return { rate: 0.7, pauseMs: 1500 };
-      case 'A2': return { rate: 0.8, pauseMs: 1200 };
-      case 'B1': return { rate: 0.9, pauseMs: 1000 };
-      case 'B2': return { rate: 0.95, pauseMs: 800 };
-      case 'C1': return { rate: 1.0, pauseMs: 600 };
-      case 'C2': return { rate: 1.0, pauseMs: 500 };
-      default: return { rate: 0.9, pauseMs: 1000 };
+  const splitLongSegment = (segment: string, maxChunkLength: number): string[] => {
+    const trimmed = segment.trim();
+    if (!trimmed) return [];
+    if (trimmed.length <= maxChunkLength) return [trimmed];
+
+    const clauses = trimmed
+      .replace(/([,;:\u3001\uff0c\uff1b\uff1a\u2014\u2013]+["'\u201d\u2019\u300d\u300f\)\]]*)(?=\s|[^\s])/g, '$1\n')
+      .split(/\n+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+
+    const chunks: string[] = [];
+    let current = '';
+
+    const pushHardSliced = (text: string) => {
+      const codePoints = Array.from(text);
+      let slice = '';
+      for (const ch of codePoints) {
+        if (slice.length + ch.length > maxChunkLength) {
+          if (slice.trim()) chunks.push(slice.trim());
+          slice = ch;
+        } else {
+          slice += ch;
+        }
+      }
+      if (slice.trim()) chunks.push(slice.trim());
+    };
+
+    const appendPart = (part: string) => {
+      if (part.length > maxChunkLength) {
+        if (current) {
+          chunks.push(current);
+          current = '';
+        }
+        const words = part.split(/\s+/).filter(Boolean);
+        if (words.length > 1) {
+          for (const word of words) {
+            if (word.length > maxChunkLength) {
+              if (current) {
+                chunks.push(current);
+                current = '';
+              }
+              pushHardSliced(word);
+            } else if (!current) {
+              current = word;
+            } else if (current.length + 1 + word.length <= maxChunkLength) {
+              current += ` ${word}`;
+            } else {
+              chunks.push(current);
+              current = word;
+            }
+          }
+          if (current) {
+            chunks.push(current);
+            current = '';
+          }
+        } else {
+          pushHardSliced(part);
+        }
+        return;
+      }
+
+      if (!current) {
+        current = part;
+      } else if (current.length + 1 + part.length <= maxChunkLength) {
+        current += ` ${part}`;
+      } else {
+        chunks.push(current);
+        current = part;
+      }
+    };
+
+    for (const clause of clauses) {
+      appendPart(clause);
     }
+    if (current) chunks.push(current);
+
+    return chunks;
   };
 
-  const playNextSentence = async () => {
-    if (!isPlayingRef.current || utteranceQueueRef.current.length === 0) {
+  const splitTextForSpeech = (text: string, maxChunkLength = 500): string[] => {
+    const normalized = text.replace(/\\n/g, '\n').replace(/\r\n/g, '\n');
+    const paragraphs = normalized.split(/\n+/).map(p => p.trim()).filter(Boolean);
+    const result: string[] = [];
+
+    for (const paragraph of paragraphs) {
+      const sentences = paragraph
+        // Split after CJK / full-width sentence terminators even without spaces
+        .replace(/([\u3002\uff01\uff1f\uff0e\u2026]+["'\u201d\u2019\u300d\u300f\)\]]*)/g, '$1\n')
+        // Split after ASCII sentence terminators followed by whitespace
+        .replace(/([.!?]+["'\u201d\u2019\)\]]*)\s+/g, '$1\n')
+        .split(/\n+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      for (const sentence of sentences) {
+        result.push(...splitLongSegment(sentence, maxChunkLength));
+      }
+    }
+
+    return result;
+  };
+
+  const getSpeechRate = (cefrLevel: string): number => {
+    if (cefrLevel.startsWith('A1')) return 0.7;
+    if (cefrLevel.startsWith('A2')) return 0.8;
+    if (cefrLevel.startsWith('B1')) return 0.9;
+    if (cefrLevel.startsWith('B2')) return 0.95;
+    if (cefrLevel.startsWith('C1') || cefrLevel.startsWith('C2')) return 1.0;
+    return 0.9;
+  };
+
+  const prefetchNextSentence = (sessionId: number, voiceName: string) => {
+    if (!isPlayingRef.current || playbackSessionRef.current !== sessionId) return;
+    const nextText = utteranceQueueRef.current[0];
+    if (!nextText) return;
+    if (prefetchedSpeechRef.current && prefetchedSpeechRef.current.sessionId === sessionId && prefetchedSpeechRef.current.text === nextText) {
+      return;
+    }
+
+    if (prefetchAbortControllerRef.current) {
+      prefetchAbortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    prefetchAbortControllerRef.current = controller;
+    const promise = generateSpeech(nextText, voiceName, controller.signal);
+    promise.catch(() => {});
+    prefetchedSpeechRef.current = { sessionId, text: nextText, promise };
+  };
+
+  const playNextSentence = async (sessionId: number) => {
+    if (!isPlayingRef.current || playbackSessionRef.current !== sessionId) {
+      return;
+    }
+
+    if (utteranceQueueRef.current.length === 0) {
       setIsPlaying(false);
+      isPlayingRef.current = false;
       return;
     }
 
     const text = utteranceQueueRef.current.shift();
     if (!text) {
-      playNextSentence();
+      playNextSentence(sessionId);
       return;
     }
 
     try {
-      // Use a default voice, or map based on language if needed
-      // Gemini TTS currently has 'Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'
-      const voiceName = 'Kore'; 
-      
-      const base64Audio = await generateSpeech(apiKey, text, voiceName);
-      
-      if (!isPlayingRef.current) return;
-      
+      const voiceName = 'Kore';
+      let base64Audio: string;
+
+      const prefetched = prefetchedSpeechRef.current;
+      if (prefetched && prefetched.sessionId === sessionId && prefetched.text === text) {
+        prefetchedSpeechRef.current = null;
+        abortControllerRef.current = prefetchAbortControllerRef.current;
+        prefetchAbortControllerRef.current = null;
+        base64Audio = await prefetched.promise;
+      } else {
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        base64Audio = await generateSpeech(text, voiceName, controller.signal);
+      }
+
+      if (!isPlayingRef.current || playbackSessionRef.current !== sessionId) return;
+
       const binaryString = window.atob(base64Audio);
       const len = binaryString.length;
       const bytes = new Uint8Array(len);
       for (let i = 0; i < len; i++) {
         bytes[i] = binaryString.charCodeAt(i);
       }
-      
-      const audioCtx = audioContextRef.current;
-      if (!audioCtx) throw new Error("AudioContext not initialized");
-      
+
+      const audioCtx = ensureAudioContext();
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
       }
 
-      const { rate, pauseMs } = getSpeechSettings(level);
-      
+      if (!isPlayingRef.current || playbackSessionRef.current !== sessionId) return;
+
+      const rate = getSpeechRate(level);
       let source: AudioBufferSourceNode;
-      
+
       try {
         const bufferCopy = bytes.buffer.slice(0);
         const buffer = await audioCtx.decodeAudioData(bufferCopy);
         source = audioCtx.createBufferSource();
         source.buffer = buffer;
-      } catch (e) {
-        // Fallback to raw PCM
-        const floats = new Float32Array(bytes.length / 2);
-        const dataView = new DataView(bytes.buffer);
-        for (let i = 0; i < floats.length; i++) {
+      } catch {
+        // Fallback to headerless 24kHz mono 16-bit PCM
+        const sampleCount = Math.floor(bytes.length / 2);
+        const floats = new Float32Array(sampleCount);
+        const dataView = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+        for (let i = 0; i < sampleCount; i++) {
           const int16 = dataView.getInt16(i * 2, true);
           floats[i] = int16 / 32768;
         }
-        const buffer = audioCtx.createBuffer(1, floats.length, 24000);
+        const buffer = audioCtx.createBuffer(1, Math.max(1, sampleCount), 24000);
         buffer.getChannelData(0).set(floats);
         source = audioCtx.createBufferSource();
         source.buffer = buffer;
       }
-      
+
+      if (!isPlayingRef.current || playbackSessionRef.current !== sessionId) return;
+
       source.playbackRate.value = rate;
       source.connect(audioCtx.destination);
-      
+
       source.onended = () => {
-        if (isPlayingRef.current) {
+        if (isPlayingRef.current && playbackSessionRef.current === sessionId) {
           if (utteranceQueueRef.current.length > 0) {
-            playNextSentence();
+            playNextSentence(sessionId);
           } else {
             setIsPlaying(false);
+            isPlayingRef.current = false;
           }
         }
       };
-      
+
       audioSourceRef.current = source;
       source.start(0);
-      
+      prefetchNextSentence(sessionId, voiceName);
     } catch (error) {
-      console.error("Speech generation error:", error);
-      setIsPlaying(false);
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        return;
+      }
+      if (playbackSessionRef.current === sessionId) {
+        console.error("Speech generation error:", error);
+        setSpeechError(error instanceof Error ? error.message : "Failed to play audio.");
+        setIsPlaying(false);
+        isPlayingRef.current = false;
+      }
     }
   };
 
   const handleReadAloud = () => {
-    if (!apiKey) {
-      console.error("API key is required for text-to-speech");
-      return;
-    }
+    setSpeechError(null);
 
     if (isPlaying) {
       stopSpeech();
       return;
     }
 
-    const textToRead = cleanTextForSpeech(story.content);
-    
-    // Split text into sentences to allow for custom pauses between them
-    const sentences = textToRead
-      .replace(/([.!?])\s+/g, "$1|")
-      .split("|")
-      .map(s => s.trim())
-      .filter(s => s.length > 0);
+    const textToRead = cleanTextForSpeech(story.content || "").trim();
+    if (!textToRead) {
+      setSpeechError("No story text available to read aloud.");
+      return;
+    }
 
-    utteranceQueueRef.current = sentences.length > 0 ? sentences : [textToRead];
-    
+    // Unlock/resume AudioContext synchronously inside user click gesture for browser autoplay compliance
+    try {
+      const audioCtx = ensureAudioContext();
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.resume();
+      }
+    } catch {
+      setSpeechError("Audio playback is not supported in this browser.");
+      return;
+    }
+
+    const sentences = splitTextForSpeech(textToRead, 500);
+    if (sentences.length === 0) {
+      setSpeechError("No story text available to read aloud.");
+      return;
+    }
+
+    stopSpeech();
+    const sessionId = playbackSessionRef.current;
+    utteranceQueueRef.current = sentences;
+
     setIsPlaying(true);
     isPlayingRef.current = true;
-    playNextSentence();
+    void playNextSentence(sessionId);
   };
 
+  const displayContent = useMemo(() => {
+    if (!story.content) return '';
+    const trimmedStreaming = isStreamingStory
+      ? story.content.replace(/\{[^{}]*$/, '')
+      : story.content;
+    return deduplicateVocabTags(trimmedStreaming);
+  }, [story.content, isStreamingStory]);
+
   const paragraphs = useMemo(() => {
-    if (!story.content) return [];
-    const normalizedContent = story.content.replace(/\\n/g, '\n');
+    if (!displayContent) return [];
+    const normalizedContent = displayContent.replace(/\\n/g, '\n');
     return normalizedContent.split(/\n+/).filter(p => p.trim().length > 0);
-  }, [story.content]);
+  }, [displayContent]);
 
   // Extract all vocabulary for Flash Cards
   const vocabList = useMemo(() => {
-    if (!story.content) return [];
+    if (!displayContent) return [];
     const regex = /\{([^{}|]+?)\s*\|\s*([^{}|]+?)\}/g;
     const list: VocabItem[] = [];
     let match;
     const seen = new Set<string>();
 
-    while ((match = regex.exec(story.content)) !== null) {
+    while ((match = regex.exec(displayContent)) !== null) {
       const word = match[1].trim();
       const translation = match[2].trim();
-      if (word && translation && !seen.has(word)) {
+      const key = word.toLocaleLowerCase();
+      if (word && translation && !seen.has(key)) {
         list.push({ word, translation });
-        seen.add(word);
+        seen.add(key);
       }
     }
     return list;
-  }, [story.content]);
+  }, [displayContent]);
 
   const handleBackgroundClick = () => {
     setActiveTooltipId(null);
@@ -482,22 +733,19 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
     }));
   };
 
-  const toggleCardFlip = (index: number) => {
+  const toggleCardFlip = (vocabItem: VocabItem) => {
+    const cardKey = vocabItem.word.toLocaleLowerCase();
+    const isCurrentlyFlipped = flippedCards.has(cardKey);
     setFlippedCards(prev => {
       const newSet = new Set(prev);
-      const isCurrentlyFlipped = newSet.has(index);
-      
       if (isCurrentlyFlipped) {
-        newSet.delete(index);
-        // If removing flip, we call toggle with false (remove from saved)
-        onFlashCardToggle(vocabList[index].word, vocabList[index].translation, false);
+        newSet.delete(cardKey);
       } else {
-        newSet.add(index);
-        // If adding flip, we call toggle with true (add to saved)
-        onFlashCardToggle(vocabList[index].word, vocabList[index].translation, true);
+        newSet.add(cardKey);
       }
       return newSet;
     });
+    onFlashCardToggle(vocabItem.word, vocabItem.translation, !isCurrentlyFlipped);
   };
 
   const theme = getThemeForStyle(storyStyle);
@@ -571,7 +819,8 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
           <UITooltip content={isPlaying ? translations.stopReading : translations.readAloud} position="left">
             <button 
               onClick={handleReadAloud}
-              className={`rounded-full p-3 transition-all duration-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 ${
+              disabled={isStreamingStory}
+              className={`rounded-full p-3 transition-all duration-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:opacity-40 disabled:cursor-not-allowed ${
                 isPlaying 
                   ? "bg-indigo-100 text-indigo-600 shadow-indigo-200 shadow-lg scale-110 hover:bg-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-400 dark:shadow-none animate-pulse" 
                   : "bg-gray-50 text-gray-400 shadow-sm hover:bg-gray-100 hover:text-gray-600 hover:scale-105 dark:bg-gray-800 dark:text-gray-500 dark:hover:text-gray-300"
@@ -584,7 +833,8 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
           <UITooltip content={isBookmarked ? translations.bookmarked : translations.bookmarkStory} position="left">
             <button 
               onClick={onToggleBookmark}
-              className={`rounded-full p-3 transition-all duration-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 ${
+              disabled={isStreamingStory}
+              className={`rounded-full p-3 transition-all duration-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:opacity-40 disabled:cursor-not-allowed ${
                 isBookmarked 
                   ? "bg-amber-100 text-amber-600 shadow-amber-200 shadow-lg scale-110 hover:bg-amber-200 dark:bg-amber-900/50 dark:text-amber-400 dark:shadow-none" 
                   : "bg-gray-50 text-gray-400 shadow-sm hover:bg-gray-100 hover:text-gray-600 hover:scale-105 dark:bg-gray-800 dark:text-gray-500 dark:hover:text-gray-300"
@@ -597,19 +847,39 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
 
         {/* Story Section */}
         <section onClick={handleBackgroundClick} className="pt-2">
+          {speechError && (
+            <div
+              role="alert"
+              className="mb-6 flex items-center justify-between rounded-xl bg-red-50 px-4 py-3 text-sm font-medium text-red-700 ring-1 ring-red-200 dark:bg-red-900/20 dark:text-red-300 dark:ring-red-900/50 font-sans"
+            >
+              <span>{speechError}</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSpeechError(null);
+                }}
+                className="ml-4 text-xs font-bold uppercase tracking-wider text-red-600 hover:underline dark:text-red-300"
+              >
+                {translations.close}
+              </button>
+            </div>
+          )}
+
           <h2 className="mb-6 mr-12 text-3xl font-extrabold text-gray-900 dark:text-white sm:text-5xl text-center tracking-tight leading-tight font-display">
-            {story.title}
+            {cleanTextForSpeech(deduplicateVocabTags((story.title || '').replace(/\{[^{}]*$/, '')))}
           </h2>
           
           {story.shortDescription && (
             <p className="mb-10 text-center text-lg font-medium text-gray-500 dark:text-gray-400 max-w-2xl mx-auto font-sans leading-relaxed">
-              {story.shortDescription}
+              {cleanTextForSpeech(deduplicateVocabTags(story.shortDescription.replace(/\{[^{}]*$/, '')))}
             </p>
           )}
 
           <div className={`prose max-w-none ${theme.prose}`}>
             {paragraphs.map((paragraph, pIndex) => {
               const segments = parseParagraph(paragraph);
+              const isLastParagraph = pIndex === paragraphs.length - 1;
               
               return (
                 <p key={pIndex} className="mb-8 last:mb-0 text-justify">
@@ -655,7 +925,7 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
                         <div 
                            id={`tooltip-${uniqueId}`}
                            className={`absolute bottom-full left-1/2 mb-3 z-50 -translate-x-1/2 transition-all duration-200 ease-out origin-bottom ${
-                             isOpen ? 'opacity-100 scale-100 translate-y-0' : 'opacity-0 scale-95 translate-y-2 pointer-events-none'
+                             isOpen ? 'opacity-100 scale-100 translate-y-0' : 'opacity-0 scale-95 translate-y-2 pointer-events-none select-none'
                            }`}
                         >
                             <div className="relative rounded-2xl bg-[#0B1120] px-5 py-3 text-base font-semibold text-white shadow-2xl whitespace-nowrap dark:bg-white dark:text-gray-900 font-sans">
@@ -666,9 +936,19 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
                       </span>
                     );
                   })}
+                  {isStreamingStory && isLastParagraph && (
+                    <span className="inline-block w-1.5 h-5 ml-1 align-middle bg-indigo-500 animate-pulse rounded-sm" aria-hidden="true" />
+                  )}
                 </p>
               );
             })}
+            {isStreamingStory && paragraphs.length === 0 && (
+              <div className="space-y-4 py-2" aria-hidden="true">
+                <div className="h-4 w-full rounded bg-gray-100 dark:bg-gray-800 animate-pulse" />
+                <div className="h-4 w-11/12 rounded bg-gray-100 dark:bg-gray-800 animate-pulse" />
+                <div className="h-4 w-4/5 rounded bg-gray-100 dark:bg-gray-800 animate-pulse" />
+              </div>
+            )}
           </div>
         </section>
 
@@ -677,7 +957,7 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
             <UITooltip content={translations.previousPage} position="top">
               <button
                   onClick={onPrevPage}
-                  disabled={!canGoPrev || isGeneratingNext}
+                  disabled={!canGoPrev}
                   className="group flex items-center space-x-2 rounded-2xl border-0 bg-gray-100 px-6 py-3.5 text-sm font-bold text-gray-600 transition-all hover:bg-gray-200 hover:text-indigo-600 disabled:opacity-50 disabled:cursor-not-allowed dark:bg-gray-800 dark:text-gray-400 dark:hover:bg-gray-700"
               >
                   <ArrowLeft className="h-4 w-4 transition-transform group-hover:-translate-x-1" />
@@ -688,6 +968,12 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
             <UITooltip content={translations.nextPage} position="top">
               <button
                   onClick={onNextPage}
+                  onMouseEnter={() => {
+                    if (!hasNextPageInHistory && !isGeneratingNext) onPrefetchNextPage?.();
+                  }}
+                  onFocus={() => {
+                    if (!hasNextPageInHistory && !isGeneratingNext) onPrefetchNextPage?.();
+                  }}
                   disabled={!canGoNext || isGeneratingNext}
                   className={`group flex items-center space-x-2 rounded-2xl px-8 py-3.5 text-sm font-bold shadow-lg transition-all active:scale-95 disabled:opacity-70 disabled:cursor-not-allowed disabled:active:scale-100
                       ${!hasNextPageInHistory 
@@ -712,7 +998,7 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
         </div>
 
         {/* Grammar Note */}
-        {story.grammarPoint && (
+        {story.grammarPoint ? (
           <div className="mt-12 rounded-2xl border-0 bg-gradient-to-br from-indigo-50 to-white p-6 shadow-sm ring-1 ring-indigo-100 dark:from-indigo-900/20 dark:to-gray-800 dark:ring-indigo-900/30 font-sans">
             <div className="flex items-start space-x-4">
               <div className="rounded-xl bg-indigo-100 p-2.5 dark:bg-indigo-900/40 shrink-0">
@@ -728,19 +1014,57 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
               </div>
             </div>
           </div>
-        )}
+        ) : isLoadingStudyAids ? (
+          <div className="mt-12 rounded-2xl border-0 bg-gray-50/80 p-6 ring-1 ring-gray-200/70 dark:bg-gray-800/40 dark:ring-gray-800 font-sans animate-pulse">
+            <div className="flex items-center space-x-3 text-sm font-semibold text-gray-500 dark:text-gray-400">
+              <Loader2 className="h-4 w-4 animate-spin text-indigo-500" />
+              <span>{translations.loadingTranslation || "Preparing translation & grammar note..."}</span>
+            </div>
+          </div>
+        ) : null}
 
-        <div className="flex justify-center pt-4 font-sans">
-            <UITooltip content={showTranslation ? "Hide English Translation" : "Show English Translation"} position="top">
-              <button 
+        {(story.englishTranslation || isLoadingStudyAids) && (
+          <div className="space-y-6 pt-4 font-sans">
+            <div className="flex justify-center">
+              <UITooltip content={showTranslation ? translations.hideTranslation : translations.showTranslation} position="top">
+                <button
+                  type="button"
+                  aria-expanded={showTranslation}
+                  disabled={!story.englishTranslation}
                   onClick={() => setShowTranslation(!showTranslation)}
-                  className="flex items-center space-x-2 text-sm font-bold text-indigo-600 hover:text-indigo-800 dark:text-indigo-400 dark:hover:text-indigo-300 focus:outline-none transition-colors rounded-full py-2 px-4 hover:bg-indigo-50 dark:hover:bg-indigo-900/20"
-              >
-                  <Languages className="h-4 w-4" />
+                  className="flex items-center space-x-2 text-sm font-bold text-indigo-600 hover:text-indigo-800 dark:text-indigo-400 dark:hover:text-indigo-300 focus:outline-none transition-colors rounded-full py-2 px-4 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 disabled:opacity-60 disabled:cursor-wait"
+                >
+                  {isLoadingStudyAids && !story.englishTranslation ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Languages className="h-4 w-4" />
+                  )}
                   <span>{showTranslation ? translations.hideTranslation : translations.showTranslation}</span>
-              </button>
-            </UITooltip>
-        </div>
+                </button>
+              </UITooltip>
+            </div>
+
+            {showTranslation && story.englishTranslation && (
+              <div className="rounded-2xl bg-gray-50 p-6 sm:p-8 shadow-sm ring-1 ring-gray-200/80 dark:bg-gray-800/60 dark:ring-gray-700 animate-fade-in">
+                <div className="flex items-center space-x-2 mb-4">
+                  <Languages className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  <h3 className="text-xs font-bold uppercase tracking-widest text-indigo-900 dark:text-indigo-300">
+                    {translations.translationTitle}
+                  </h3>
+                </div>
+                <div className="space-y-4 text-gray-700 dark:text-gray-300 text-base sm:text-lg leading-relaxed">
+                  {story.englishTranslation
+                    .replace(/\\n/g, '\n')
+                    .split(/\n+/)
+                    .filter((p) => p.trim().length > 0)
+                    .map((paragraph, idx) => (
+                      <p key={idx}>{paragraph}</p>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Tabbed Interface for Quiz/Flash Cards */}
         {(showQuiz || showFlashCards) && (
@@ -791,12 +1115,30 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
                 )}
                 
                 {/* Quiz Content */}
-                {showQuiz && activeTab === 'quiz' && (
+                {showQuiz && activeTab === 'quiz' && (() => {
+                    const quizItems = Array.isArray(story.quiz) ? story.quiz : [];
+                    if (quizItems.length === 0) {
+                        if (isLoadingQuiz) {
+                            return (
+                                <div className="animate-fade-in flex flex-col items-center justify-center gap-3 py-12 text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/50 rounded-3xl border border-dashed border-gray-200 dark:border-gray-700">
+                                    <Loader2 className="h-6 w-6 animate-spin text-indigo-500" />
+                                    <span className="text-sm font-semibold">{translations.loadingQuiz || "Generating comprehension quiz..."}</span>
+                                </div>
+                            );
+                        }
+                        return (
+                            <div className="animate-fade-in text-center py-12 text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/50 rounded-3xl border border-dashed border-gray-200 dark:border-gray-700">
+                                {translations.noQuizFound}
+                            </div>
+                        );
+                    }
+                    return (
                     <div className="space-y-6 animate-fade-in">
-                        {story.quiz.map((item, index) => {
+                        {quizItems.map((item, index) => {
                             const selectedAnswer = quizAnswers[index];
                             const isCorrect = selectedAnswer === item.correctAnswer;
                             const hasAnswered = selectedAnswer != null;
+                            const options = Array.isArray(item.options) ? item.options : [];
 
                             return (
                             <div key={index} className="group relative rounded-3xl border border-gray-100 bg-white p-8 transition-all duration-300 hover:shadow-xl hover:shadow-gray-200/50 hover:border-gray-200 dark:border-gray-800 dark:bg-[#151d30] dark:hover:border-gray-700 dark:hover:shadow-none overflow-hidden">
@@ -806,7 +1148,7 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
                                 </p>
                                 
                                 <div className="space-y-3">
-                                {item.options.map((option) => {
+                                {options.map((option) => {
                                     let buttonStyle = "border-gray-100 bg-gray-50 text-gray-700 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-indigo-900/20 dark:hover:text-indigo-300 dark:hover:border-indigo-800";
                                     let icon = null;
                                     
@@ -856,7 +1198,8 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
                             );
                         })}
                     </div>
-                )}
+                    );
+                })()}
 
                 {/* Flash Cards Content */}
                 {showFlashCards && activeTab === 'flashcards' && (
@@ -867,15 +1210,16 @@ export const StoryDisplay: React.FC<StoryDisplayProps> = ({
                             </div>
                         ) : (
                             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
-                                {vocabList.map((item, index) => {
-                                    const isFlipped = flippedCards.has(index);
+                                {vocabList.map((item) => {
+                                    const cardKey = item.word.toLocaleLowerCase();
+                                    const isFlipped = flippedCards.has(cardKey);
                                     return (
                                         <div 
-                                            key={index}
+                                            key={cardKey}
                                             className="group perspective-1000 cursor-pointer h-48"
                                         >
                                             <button 
-                                                onClick={() => toggleCardFlip(index)}
+                                                onClick={() => toggleCardFlip(item)}
                                                 className={`relative h-full w-full transition-all duration-500 transform-style-3d text-left focus:outline-none focus:ring-2 focus:ring-indigo-500 rounded-2xl ${isFlipped ? 'rotate-y-180' : ''}`}
                                                 title={translations.clickToFlip}
                                                 aria-label={`${item.word}, ${translations.clickToFlip}`}

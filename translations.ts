@@ -53,11 +53,13 @@ export const TRANSLATIONS: Record<AppLanguage, Record<string, string>> = {
     savedFlashCards: "Saved Flash Cards",
     noSavedFlashCards: "No saved flash cards yet. Flip cards in stories to save them.",
     removeFlashCard: "Remove card",
-    apiKey: "Gemini API Key",
-    apiKeyPlaceholder: "Enter your Gemini API key...",
-    apiKeyHelp: "Your key is stored locally in your browser.",
     readAloud: "Read aloud",
-    stopReading: "Stop reading"
+    stopReading: "Stop reading",
+    noQuizFound: "No quiz questions available for this story.",
+    tryAgain: "Try Again",
+    storageFullWarning: "Browser storage is full. Your latest changes could not be saved locally.",
+    loadingTranslation: "Preparing translation & grammar note...",
+    loadingQuiz: "Generating comprehension quiz..."
   },
   Finnish: {
     appTitle: "LinguaTale",
@@ -110,11 +112,13 @@ export const TRANSLATIONS: Record<AppLanguage, Record<string, string>> = {
     savedFlashCards: "Tallennetut kortit",
     noSavedFlashCards: "Ei tallennettuja kortteja. Käännä kortteja tarinoissa tallentaaksesi ne.",
     removeFlashCard: "Poista kortti",
-    apiKey: "Gemini API-avain",
-    apiKeyPlaceholder: "Syötä Gemini API-avaimesi...",
-    apiKeyHelp: "Avain tallennetaan paikallisesti selaimeesi.",
     readAloud: "Lue ääneen",
-    stopReading: "Lopeta lukeminen"
+    stopReading: "Lopeta lukeminen",
+    noQuizFound: "Tälle tarinalle ei ole visakysymyksiä.",
+    tryAgain: "Yritä uudelleen",
+    storageFullWarning: "Selaimen tallennustila on täynnä. Viimeisimpiä muutoksia ei voitu tallentaa paikallisesti.",
+    loadingTranslation: "Valmistellaan käännöstä ja kielioppihuomiota...",
+    loadingQuiz: "Luodaan luetunymmärtämisvisaa..."
   },
   Vietnamese: {
     appTitle: "LinguaTale",
@@ -167,10 +171,12 @@ export const TRANSLATIONS: Record<AppLanguage, Record<string, string>> = {
     savedFlashCards: "Thẻ đã lưu",
     noSavedFlashCards: "Chưa có thẻ nào. Lật thẻ trong truyện để lưu.",
     removeFlashCard: "Xóa thẻ",
-    apiKey: "Khóa API Gemini",
-    apiKeyPlaceholder: "Nhập khóa API Gemini của bạn...",
-    apiKeyHelp: "Khóa của bạn được lưu cục bộ trong trình duyệt.",
     readAloud: "Đọc to",
-    stopReading: "Dừng đọc"
+    stopReading: "Dừng đọc",
+    noQuizFound: "Không có câu hỏi nào cho truyện này.",
+    tryAgain: "Thử lại",
+    storageFullWarning: "Bộ nhớ trình duyệt đã đầy. Không thể lưu các thay đổi mới nhất.",
+    loadingTranslation: "Đang chuẩn bị bản dịch & điểm ngữ pháp...",
+    loadingQuiz: "Đang tạo câu hỏi đọc hiểu..."
   }
 };

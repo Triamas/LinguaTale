@@ -47,11 +47,6 @@ export interface StoryResponse {
   englishTranslation: string;
   grammarPoint?: string; // Explicit grammar noticing in L1
   quiz: QuizQuestion[];
-  // Metadata for pedagogical verification (not shown to user)
-  vocabularyMetadata: Record<string, {
-    level: string;
-    reason: string;
-  }>;
 }
 
 export interface SavedStory {

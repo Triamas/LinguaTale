@@ -53,7 +53,9 @@ export const SavedStoriesModal: React.FC<SavedStoriesModalProps> = ({
             </div>
           ) : (
             <div className="grid gap-4 sm:grid-cols-2">
-              {savedStories.sort((a,b) => b.createdAt - a.createdAt).map((story) => (
+              {[...savedStories].sort((a, b) => b.createdAt - a.createdAt).map((story) => {
+                const history = Array.isArray(story.history) ? story.history : [];
+                return (
                 <div key={story.id} className="relative flex flex-col justify-between rounded-xl border border-gray-200 bg-white p-4 shadow-sm transition-all hover:border-indigo-200 hover:shadow-md dark:border-gray-700 dark:bg-gray-800 dark:hover:border-indigo-500/50">
                   <div>
                     <div className="mb-2 flex items-center justify-between">
@@ -65,10 +67,10 @@ export const SavedStoriesModal: React.FC<SavedStoriesModalProps> = ({
                       </span>
                     </div>
                     <h4 className="mb-1 line-clamp-2 font-semibold text-gray-900 dark:text-white">
-                      {story.history[0]?.title || "Untitled Story"}
+                      {history[0]?.title || "Untitled Story"}
                     </h4>
                     <p className="mb-4 text-xs text-gray-500 dark:text-gray-400">
-                      {new Date(story.createdAt).toLocaleDateString()} • {story.history.length} {translations.page.toLowerCase()}(s)
+                      {Number.isFinite(story.createdAt) ? new Date(story.createdAt).toLocaleDateString() : "—"} • {history.length} {translations.page.toLowerCase()}(s)
                     </p>
                   </div>
                   
@@ -87,13 +89,14 @@ export const SavedStoriesModal: React.FC<SavedStoriesModalProps> = ({
                       onClick={() => onDeleteStory(story.id)}
                       className="rounded-lg border border-red-200 p-2 text-red-600 hover:bg-red-50 focus:outline-none focus:ring-2 focus:ring-red-500 dark:border-red-900/50 dark:text-red-400 dark:hover:bg-red-900/20"
                       title={translations.delete}
-                      aria-label={`${translations.delete} ${story.history[0]?.title}`}
+                      aria-label={`${translations.delete} ${history[0]?.title || "Untitled Story"}`}
                     >
                       <Trash2 className="h-4 w-4" />
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -64,7 +64,7 @@ export const SavedFlashCardsModal: React.FC<SavedFlashCardsModalProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
-              {savedFlashCards.sort((a,b) => b.createdAt - a.createdAt).map((card) => {
+              {[...savedFlashCards].sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0)).map((card) => {
                 const isFlipped = flippedCardIds.has(card.id);
                 return (
                   <div key={card.id} className="relative group perspective-1000 h-40">
